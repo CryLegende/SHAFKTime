@@ -35,20 +35,20 @@ Avec **SHNetwork** installé (et `reseau.actif: true`, valeur par défaut), plus
 
 Les mondes autorisés (`whitelist-worlds`) n'existent que sur le serveur du spawn : les sessions AFK ne tournent que là. Le temps, lui, se remplit depuis n'importe quel serveur (votes, boutique), d'où la base partagée.
 
-Sans SHNetwork, ou sans les clés `reseau` dans la configuration, le plugin se comporte comme avant : `players.yml`. Si la base est injoignable au démarrage, il reste en mode local. La table se crée toute seule, ou à la main avec `sql/schema.sql`.
+Sans SHNetwork, ou sans les clés `reseau` dans la configuration, le temps reste dans `players.yml`. Si la base est injoignable au démarrage, il reste en mode local. La table se crée toute seule, ou à la main avec `sql/schema.sql`.
 
 ## Commandes
 
-Racine d'administration `/shafktime` (console comprise), sans alias. Sans argument, elle rappelle les sous-commandes que l'on a le droit d'utiliser.
+Racine d'administration `/shafktime` (console comprise). Sans argument, elle rappelle les sous-commandes que l'on a le droit d'utiliser.
 
-| Commande | Description | Permission |
-|---|---|---|
-| `/shafktime check <joueur>` | Temps AFK en réserve. | `shafktime.admin.check` |
-| `/shafktime add <joueur> <durée>` | Ajoute du temps (`5s`, `10m`, `2h`, `1d`). | `shafktime.admin.add` |
-| `/shafktime take <joueur> <durée>` | Retire du temps. | `shafktime.admin.take` |
-| `/shafktime set <joueur> <durée>` | Fixe le temps. | `shafktime.admin.set` |
-| `/shafktime import` | Mode réseau : copie les temps de `players.yml` dans la base, sans rien écraser. | `shafktime.admin.import` |
-| `/shafktime reload` | Recharge `config.yml` et `messages.yml`. Un fichier illisible ne change rien : le message donne le fichier et l'erreur. `players.yml` n'est jamais relu, la section `reseau` demande un redémarrage. | `shafktime.admin.reload` |
+| Commande | Alias | Description | Permission |
+|---|---|---|---|
+| `/shafktime check <joueur>` | — | Temps AFK en réserve. | `shafktime.admin.check` |
+| `/shafktime add <joueur> <durée>` | — | Ajoute du temps (`5s`, `10m`, `2h`, `1d`). | `shafktime.admin.add` |
+| `/shafktime take <joueur> <durée>` | — | Retire du temps. | `shafktime.admin.take` |
+| `/shafktime set <joueur> <durée>` | — | Fixe le temps. | `shafktime.admin.set` |
+| `/shafktime import` | — | Mode réseau : copie les temps de `players.yml` dans la base, sans rien écraser. | `shafktime.admin.import` |
+| `/shafktime reload` | — | Recharge `config.yml` et `messages.yml`. Un fichier illisible ne change rien : le message donne le fichier et l'erreur. `players.yml` n'est jamais relu, la section `reseau` demande un redémarrage. | `shafktime.admin.reload` |
 
 `add`, `take`, `set` et `check` visent un joueur connecté. `add` est aussi lancé en console par les récompenses de vote, la boutique et les caisses.
 
@@ -74,7 +74,7 @@ Fichiers par défaut, avec des valeurs d'exemple. Cliquez sur un fichier pour l'
 plugins/SHAFKTime/
 ├── <a href="src/main/resources/config.yml">config.yml</a>     réglages du gain, mondes, bossbar et actionbar, mode réseau
 ├── <a href="src/main/resources/messages.yml">messages.yml</a>   messages du plugin
-└── players.yml    temps AFK de chaque joueur (données, créé par le plugin)
+└── <a href="src/main/resources/players.yml">players.yml</a>    temps AFK de chaque joueur (données, créé par le plugin)
 </pre>
 
 Au premier démarrage, `messages.yml` est créé à partir des sections `messages` et `admin-messages` de l'ancien `config.yml` si elles existent, puis complété par les valeurs du jar. Ces sections ne sont plus lues ensuite. Le texte de la bossbar et celui de l'actionbar restent dans `config.yml`, avec leurs options d'affichage.

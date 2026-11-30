@@ -2,9 +2,10 @@ name: SHAFKTime
 version: '${project.version}'
 main: org.Cry_Legende.sHAFKTime.SHAFKTime
 api-version: '1.20'
+description: Rapporte des SHCoins pour le temps passé AFK dans les mondes autorisés, avec bossbar et boosts par permission.
 author: Cry_Legende
 depend: [Vault]
-# SHNetwork est facultatif : sans lui, le temps AFK reste dans players.yml comme avant.
+# SHNetwork est facultatif : sans lui, le temps AFK reste dans players.yml.
 softdepend: [SHNetwork]
 # Chargées par Paper dans le classloader du plugin : le serveur n'embarque que les pilotes MySQL et SQLite.
 # Seul le mode réseau (temps AFK en MariaDB) s'en sert.
