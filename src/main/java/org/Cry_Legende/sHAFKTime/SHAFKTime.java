@@ -99,8 +99,12 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
 
     @Override
     public void onEnable() {
-        saveDefaultConfig();
-        configFile = getConfig();
+        try {
+            configFile = readConfig();
+        } catch (IOException | InvalidConfigurationException e) {
+            getLogger().severe("config.yml illisible (" + errorText(e) + "), valeurs du jar utilisées. Corrigez le fichier puis faites /shafktime reload.");
+            configFile = getConfig();
+        }
         loadSettings();
         loadMessagesAtStart();
         setupPlayersFile();
@@ -250,9 +254,18 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         autosaveTask = Bukkit.getScheduler().runTaskTimer(this, this::asyncSavePlayersData, autosaveDelay * 20L, autosaveDelay * 20L);
     }
 
-    // Texte de messages.yml, couleurs appliquées
+    // Texte de messages.yml (celui du jar s'il manque), couleurs appliquées
     private String message(String key) {
-        return ChatColor.translateAlternateColorCodes('&', messages.getString(key, key));
+        String text = messages.getString(key);
+        return ChatColor.translateAlternateColorCodes('&', text != null ? text : key);
+    }
+
+    /**
+     * config.yml du serveur, créé depuis le jar s'il manque et complété des options nouvelles du jar, avec les valeurs
+     * du jar par défaut. La liste des mondes du serveur reste la sienne.
+     */
+    private YamlConfiguration readConfig() throws IOException, InvalidConfigurationException {
+        return FichierConfig.charger(this, "config.yml", "whitelist-worlds");
     }
 
     private YamlConfiguration jarMessages() {
@@ -289,10 +302,8 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
             getDataFolder().mkdirs();
             created.save(file);
         }
-        YamlConfiguration loaded = new YamlConfiguration();
-        loaded.load(file);
-        loaded.setDefaults(defaults);
-        return loaded;
+        // textes nouveaux du jar ajoutés au fichier du serveur ; le jar reste la valeur par défaut
+        return FichierConfig.charger(this, "messages.yml");
     }
 
     // Au démarrage : un messages.yml illisible n'est jamais réécrit, les textes du jar servent en attendant
@@ -307,7 +318,9 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     }
 
     private static String errorText(Exception error) {
-        String text = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+        // erreur de FichierConfig : le fichier est déjà nommé par l'appelant, on garde l'erreur YAML d'origine
+        Throwable cause = error.getCause() instanceof InvalidConfigurationException inner ? inner : error;
+        String text = cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage();
         text = text.replaceAll("[\\s&§]+", " ").strip();
         return text.length() > 200 ? text.substring(0, 200) + "..." : text;
     }
@@ -761,19 +774,12 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
      * ni écrits ; la section reseau demande un redémarrage.
      */
     private void reloadAll(CommandSender sender) {
-        File configPath = new File(getDataFolder(), "config.yml");
-        if (!configPath.exists()) saveDefaultConfig();
-        YamlConfiguration fresh = new YamlConfiguration();
+        YamlConfiguration fresh;
         try {
-            fresh.load(configPath);
+            fresh = readConfig();
         } catch (IOException | InvalidConfigurationException e) {
             reloadFailed(sender, "config.yml", e);
             return;
-        }
-        try (InputStreamReader reader = new InputStreamReader(Objects.requireNonNull(getResource("config.yml")), StandardCharsets.UTF_8)) {
-            fresh.setDefaults(YamlConfiguration.loadConfiguration(reader));
-        } catch (IOException | RuntimeException ignored) {
-            // sans les valeurs du jar, celles du code s'appliquent
         }
         YamlConfiguration freshMessages;
         try {
