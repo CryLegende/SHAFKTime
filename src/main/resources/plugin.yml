@@ -2,11 +2,12 @@ name: SHAFKTime
 version: '${project.version}'
 main: org.Cry_Legende.sHAFKTime.SHAFKTime
 api-version: '1.20'
-description: Rapporte des SHCoins pour le temps passé AFK dans les mondes autorisés, avec bossbar et boosts par permission.
+description: Rapporte des SHCoins pour le temps passé AFK dans les mondes autorisés, avec bossbar, boosts par permission et revente du temps en réserve.
 author: Cry_Legende
 depend: [Vault]
-# SHNetwork est facultatif : sans lui, le temps AFK reste dans players.yml.
-softdepend: [SHNetwork]
+# SHNetwork est facultatif : sans lui, le temps AFK reste dans players.yml. PlaceholderAPI (placeholders) et SHLogs
+# (journal des reventes) le sont aussi.
+softdepend: [SHNetwork, PlaceholderAPI, SHLogs]
 # Chargées par Paper dans le classloader du plugin : le serveur n'embarque que les pilotes MySQL et SQLite.
 # Seul le mode réseau (temps AFK en MariaDB) s'en sert.
 libraries:
@@ -15,9 +16,9 @@ libraries:
 
 commands:
   shafktime:
-    description: Administration du temps AFK récompensé (check, add, take, set, import, reload).
+    description: Administration du temps AFK récompensé (check, add, take, set, import, reload) et revente du temps (revendre).
     usage: /shafktime <check|add|take|set|import|reload>
-    permission: shafktime.admin.check;shafktime.admin.add;shafktime.admin.take;shafktime.admin.set;shafktime.admin.import;shafktime.admin.reload
+    permission: shafktime.revendre;shafktime.admin.check;shafktime.admin.add;shafktime.admin.take;shafktime.admin.set;shafktime.admin.import;shafktime.admin.reload
 
 permissions:
   shafktime.admin:
@@ -48,6 +49,9 @@ permissions:
   shafktime.admin.reload:
     description: Recharger config.yml et messages.yml (/shafktime reload).
     default: op
+  shafktime.revendre:
+    description: Ouvrir le menu de revente du temps AFK (/shafktime revendre, lancé par le bouton du menu de /money).
+    default: true
   shafktime.boost:
     description: 'Permission de base pour appliquer un boost au gain (à utiliser avec le suffixe numérique, ex: shafktime.boost.20).'
     default: true

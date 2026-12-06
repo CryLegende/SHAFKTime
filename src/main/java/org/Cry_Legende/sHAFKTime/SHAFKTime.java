@@ -53,6 +53,8 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -60,12 +62,15 @@ import java.util.regex.Pattern;
 public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
     private Economy economy;
+    // Les écouteurs tournent sur plusieurs fils à la fois : toute lecture, écriture ou modification d'un temps
+    // (réserve, session en cours) se fait sous ce verrou, qui n'enferme jamais d'appel à Bukkit ni à Vault.
+    private final Object soldes = new Object();
     // Stocke uniquement les joueurs ayant un temps AFK > 0
-    private final Map<UUID, Long> afkBalances = new HashMap<>();
+    private final Map<UUID, Long> afkBalances = new ConcurrentHashMap<>();
     // Sessions AFK actives pour les joueurs dans un monde whitelist
-    private final Map<UUID, AfkSession> activeSessions = new HashMap<>();
+    private final Map<UUID, AfkSession> activeSessions = new ConcurrentHashMap<>();
     // Données de sessions terminées à notifier lors de la reconnexion
-    private final Map<UUID, OfflineSessionData> offlineSessions = new HashMap<>();
+    private final Map<UUID, OfflineSessionData> offlineSessions = new ConcurrentHashMap<>();
 
     private FileConfiguration configFile;
     // Textes de messages.yml (bossbar et actionbar restent dans config.yml, avec leurs options)
@@ -83,11 +88,11 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     // Non nul seulement avec SHNetwork : le temps AFK de chaque joueur est dans la base partagée
     private NetworkAfk network;
     // Mode réseau : joueurs dont le temps n'est pas encore lu en base (ni session, ni commande, ni écriture pour eux)
-    private final Set<UUID> pending = new HashSet<>();
+    private final Set<UUID> pending = ConcurrentHashMap.newKeySet();
 
     // Réglages lus une seule fois (la config n'est jamais rechargée) : les sessions tournent chaque seconde
     private Set<String> whitelistWorlds = Set.of();
-    private double moneyPerSecond;
+    private volatile double moneyPerSecond;
     private int minSession;
     private String timeFormat;
     private boolean actionbarEnabled;
@@ -96,6 +101,14 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     private String bossbarMessage;
     private BarColor bossbarColor;
     private BarStyle bossbarStyle;
+
+    // Revente du temps en SHCoins : réglages (relus au rechargement) et logique
+    private volatile Revente.Reglages reventeReglages = Revente.Reglages.defaut();
+    private Revente revente;
+    // Retire les placeholders à l'arrêt ; nul sans PlaceholderAPI
+    private Runnable unregisterPlaceholders;
+    // Une sauvegarde de players.yml est déjà prévue juste après une revente
+    private final AtomicBoolean sauvegardePrevue = new AtomicBoolean();
 
     @Override
     public void onEnable() {
@@ -123,11 +136,21 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         }
         playersLoaded = true;
 
+        declarePermissions();
+        revente = new Revente(this);
         getServer().getPluginManager().registerEvents(this, this);
+        getServer().getPluginManager().registerEvents(new Menus(), this);
         if (network != null) {
             // joueurs déjà là (rechargement à chaud) : lus comme à une arrivée
             for (Player online : Bukkit.getOnlinePlayers()) {
                 beginNetworkJoin(online);
+            }
+        } else {
+            // rechargement à chaud : les joueurs déjà dans un monde autorisé reprennent leur session
+            for (Player online : Bukkit.getOnlinePlayers()) {
+                if (isWorldWhitelisted(online.getWorld())) {
+                    startSession(online);
+                }
             }
         }
         PluginCommand cmd = getCommand("shafktime");
@@ -135,7 +158,20 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
             cmd.setExecutor(this);
             cmd.setTabCompleter(this);
         }
+        if (getServer().getPluginManager().isPluginEnabled("PlaceholderAPI")) {
+            unregisterPlaceholders = ExpansionAfk.register(this);
+        }
         scheduleAutosave();
+    }
+
+    // Un chargement à chaud n'enregistre pas les permissions de plugin.yml : celles qui restent à tous doivent exister
+    private void declarePermissions() {
+        org.bukkit.plugin.PluginManager manager = getServer().getPluginManager();
+        for (org.bukkit.permissions.Permission permission : getPluginMeta().getPermissions()) {
+            if (manager.getPermission(permission.getName()) == null) {
+                manager.addPermission(permission);
+            }
+        }
     }
 
     @Override
@@ -143,6 +179,20 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         // Annuler l'autosave s'il est actif
         if (autosaveTask != null) {
             autosaveTask.cancel();
+        }
+        if (unregisterPlaceholders != null) {
+            unregisterPlaceholders.run();
+            unregisterPlaceholders = null;
+        }
+        // Un menu de revente resté ouvert ne doit plus servir une fois le plugin arrêté
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            try {
+                if (online.getOpenInventory().getTopInventory().getHolder(false) instanceof MenuRevente) {
+                    online.closeInventory();
+                }
+            } catch (RuntimeException ignored) {
+                // joueur en train de partir : plus rien à fermer
+            }
         }
         // Terminer toutes les sessions actives (copie : endSession() retire la session de la map)
         for (AfkSession session : new ArrayList<>(activeSessions.values())) {
@@ -217,9 +267,83 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     }
 
     // Temps du joueur à cet instant : celui de sa session en cours, sinon celui de sa réserve
-    private long liveBalance(UUID uuid) {
-        AfkSession session = activeSessions.get(uuid);
-        return session != null ? session.getRemainingTime() : afkBalances.getOrDefault(uuid, 0L);
+    long liveBalance(UUID uuid) {
+        synchronized (soldes) {
+            AfkSession session = activeSessions.get(uuid);
+            return session != null ? session.remainingBalance : afkBalances.getOrDefault(uuid, 0L);
+        }
+    }
+
+    /** Résultat d'un retrait de temps pour la revente : les secondes retirées, ou la raison du refus. */
+    enum Retrait {
+        FAIT, INSUFFISANT, CHARGEMENT
+    }
+
+    /** Ce que {@link #retirerTemps} a fait : {@code retrait} et, quand il est {@code FAIT}, les secondes retirées. */
+    record Retire(Retrait retrait, long secondes) {
+    }
+
+    /**
+     * Retire du temps de la réserve du joueur, session en cours comprise, en une seule opération sous le verrou des
+     * soldes : le même temps ne peut pas être retiré deux fois, ni par deux clics, ni par la session qui le consomme.
+     * Avec {@code toutSiMoins}, on retire ce qu'il y a si c'est moins que demandé (mais jamais moins que {@code minimum}).
+     */
+    Retire retirerTemps(UUID uuid, long secondes, boolean toutSiMoins, long minimum) {
+        synchronized (soldes) {
+            if (network != null && pending.contains(uuid)) {
+                return new Retire(Retrait.CHARGEMENT, 0);
+            }
+            AfkSession session = activeSessions.get(uuid);
+            long disponible = session != null ? session.remainingBalance : afkBalances.getOrDefault(uuid, 0L);
+            long prise = toutSiMoins ? Math.min(disponible, secondes) : secondes;
+            if (prise <= 0 || prise < minimum || disponible < prise) {
+                return new Retire(Retrait.INSUFFISANT, 0);
+            }
+            fixerSolde(uuid, session, disponible - prise);
+            return new Retire(Retrait.FAIT, prise);
+        }
+    }
+
+    /** Remet du temps retiré par {@link #retirerTemps} dont le paiement a échoué. */
+    void rendreTemps(UUID uuid, long secondes) {
+        synchronized (soldes) {
+            AfkSession session = activeSessions.get(uuid);
+            long disponible = session != null ? session.remainingBalance : afkBalances.getOrDefault(uuid, 0L);
+            fixerSolde(uuid, session, disponible > Long.MAX_VALUE - secondes ? Long.MAX_VALUE : disponible + secondes);
+        }
+    }
+
+    // Sous le verrou des soldes : écrit le temps du joueur dans sa session ou, sans session, dans sa réserve
+    private void fixerSolde(UUID uuid, AfkSession session, long secondes) {
+        if (session != null) {
+            session.remainingBalance = secondes;
+        } else if (secondes > 0) {
+            afkBalances.put(uuid, secondes);
+        } else {
+            afkBalances.remove(uuid);
+        }
+    }
+
+    /**
+     * Après un changement de temps du joueur (revente, remboursement) : en mode réseau le temps part tout de suite en
+     * base ; sans lui, players.yml est réécrit dans les secondes qui suivent (une seule fois pour plusieurs changements),
+     * pour qu'un arrêt brutal ne rende pas du temps déjà payé.
+     */
+    void enregistrerBientot(UUID uuid) {
+        if (network != null) {
+            writeThrough(uuid);
+            return;
+        }
+        if (sauvegardePrevue.compareAndSet(false, true)) {
+            try {
+                Bukkit.getScheduler().runTaskLater(this, () -> {
+                    sauvegardePrevue.set(false);
+                    asyncSavePlayersData();
+                }, 40L);
+            } catch (RuntimeException arret) {
+                sauvegardePrevue.set(false);
+            }
+        }
     }
 
     // Mode réseau : temps des joueurs de ce serveur dont la lecture en base est faite
@@ -240,8 +364,11 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         if (pending.remove(uuid)) {
             return CompletableFuture.completedFuture(null); // temps jamais lu : on n'écrase rien
         }
-        long balance = liveBalance(uuid);
-        afkBalances.remove(uuid);
+        long balance;
+        synchronized (soldes) {
+            balance = liveBalance(uuid);
+            afkBalances.remove(uuid);
+        }
         return network.save(Map.of(uuid, balance));
     }
 
@@ -255,9 +382,68 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     }
 
     // Texte de messages.yml (celui du jar s'il manque), couleurs appliquées
-    private String message(String key) {
+    String message(String key) {
         String text = messages.getString(key);
         return ChatColor.translateAlternateColorCodes('&', text != null ? text : key);
+    }
+
+    /** Texte de messages.yml dont chaque {nom} est remplacé par sa valeur. */
+    String message(String key, Map<String, String> valeurs) {
+        return remplacer(message(key), valeurs);
+    }
+
+    /** Lignes de messages.yml (liste, ou texte sur plusieurs lignes), {nom} remplacés ; vide si la clé manque. */
+    List<String> messageLines(String key, Map<String, String> valeurs) {
+        List<String> lignes = messages.isList(key) ? messages.getStringList(key) : null;
+        if (lignes == null) {
+            String text = messages.getString(key);
+            lignes = text == null ? List.of() : Arrays.asList(text.split("\\R"));
+        }
+        List<String> rendu = new ArrayList<>(lignes.size());
+        for (String ligne : lignes) {
+            rendu.add(remplacer(ChatColor.translateAlternateColorCodes('&', ligne), valeurs));
+        }
+        return rendu;
+    }
+
+    private static String remplacer(String texte, Map<String, String> valeurs) {
+        String rendu = texte;
+        for (Map.Entry<String, String> valeur : valeurs.entrySet()) {
+            rendu = rendu.replace("{" + valeur.getKey() + "}", valeur.getValue());
+        }
+        return rendu;
+    }
+
+    /** Durée lue par un joueur : « 2 h 13 min », « 45 s » (unités dans messages.yml, section duree). */
+    String duree(long secondes) {
+        long reste = Math.max(0, secondes);
+        long heures = reste / 3600;
+        long minutes = (reste % 3600) / 60;
+        long secs = reste % 60;
+        List<String> morceaux = new ArrayList<>(3);
+        if (heures > 0) morceaux.add(message("duree.heures", Map.of("n", String.valueOf(heures))));
+        if (minutes > 0) morceaux.add(message("duree.minutes", Map.of("n", String.valueOf(minutes))));
+        if (secs > 0 || morceaux.isEmpty()) morceaux.add(message("duree.secondes", Map.of("n", String.valueOf(secs))));
+        // au-delà de l'heure, les secondes ne servent plus à rien
+        if (heures > 0 && morceaux.size() == 3) morceaux.remove(2);
+        return String.join(" ", morceaux);
+    }
+
+    Economy economy() {
+        return economy;
+    }
+
+    Revente revente() {
+        return revente;
+    }
+
+    Revente.Reglages reglagesRevente() {
+        return reventeReglages;
+    }
+
+    /** Montant avec espace des milliers, comme Essentials sur SkyHand : « 1 500 ». */
+    static String montantEntier(long valeur) {
+        return String.format(Locale.ROOT, "%,d", valeur).replace(',', ' ');
     }
 
     /**
@@ -293,9 +479,12 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
             YamlConfiguration created = new YamlConfiguration();
             created.options().setHeader(List.of(
                 "Messages de SHAFKTime. Couleurs avec &. Placeholders : {time}, {money}, {boost}, {player}, {server},",
-                "{commands}, {file}, {error}, {imported}, {present}. Le texte de la bossbar et celui de l'actionbar",
-                "sont dans config.yml, avec leurs options."));
+                "{commands}, {file}, {error}, {imported}, {present}, et pour la revente {reste}, {reserve}, {taux}, {minimum}.",
+                "Le texte de la bossbar et celui de l'actionbar sont dans config.yml, avec leurs options."));
             for (String key : defaults.getKeys(false)) {
+                if (defaults.isConfigurationSection(key)) {
+                    continue; // sections nouvelles : ajoutées avec leurs commentaires par FichierConfig
+                }
                 String legacy = legacyPath(key);
                 created.set(key, source.contains(legacy, true) ? source.getString(legacy) : defaults.getString(key));
             }
@@ -345,6 +534,11 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         } catch (IllegalArgumentException e) {
             bossbarStyle = BarStyle.SOLID;
         }
+        reventeReglages = Revente.Reglages.lire(configFile);
+    }
+
+    double moneyPerSecond() {
+        return moneyPerSecond;
     }
 
     // Initialise le fichier players.yml
@@ -409,11 +603,13 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     }
 
     private Map<UUID, Long> collectPlayersData() {
-        Map<UUID, Long> dataToSave = new HashMap<>(afkBalances);
-        for (Map.Entry<UUID, AfkSession> entry : activeSessions.entrySet()) {
-            dataToSave.put(entry.getKey(), entry.getValue().getRemainingTime());
+        synchronized (soldes) {
+            Map<UUID, Long> dataToSave = new HashMap<>(afkBalances);
+            for (Map.Entry<UUID, AfkSession> entry : activeSessions.entrySet()) {
+                dataToSave.put(entry.getKey(), entry.getValue().remainingBalance);
+            }
+            return dataToSave;
         }
-        return dataToSave;
     }
 
     // synchronized : une sauvegarde async encore en cours ne doit pas croiser l'écriture de onDisable()
@@ -449,13 +645,9 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         if (network != null) {
             beginNetworkJoin(p);
         }
-        if (offlineSessions.containsKey(uuid)) {
-            OfflineSessionData data = offlineSessions.remove(uuid);
-            String message = message("session-end");
-            message = message.replace("{time}", formatTime(data.sessionSeconds))
-                .replace("{money}", montant(data.moneyEarned))
-                .replace("{boost}", String.valueOf(data.boostPercentage));
-            p.sendMessage(message);
+        OfflineSessionData data = offlineSessions.remove(uuid);
+        if (data != null) {
+            p.sendMessage(sessionEndMessage(data.sessionSeconds, data.moneyEarned, data.boostPercentage, data.remaining));
         }
         if (isWorldWhitelisted(p.getWorld())) {
             if (afkBalances.getOrDefault(uuid, 0L) > 0) {
@@ -500,22 +692,42 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     private void startSession(Player p) {
         UUID uuid = p.getUniqueId();
         if (activeSessions.containsKey(uuid)) return;
-        long balance = afkBalances.getOrDefault(uuid, 0L);
-        if (balance <= 0) return;
-        // Retirer le joueur de afkBalances pour éviter une double gestion
-        afkBalances.remove(uuid);
-        AfkSession session = new AfkSession(p, balance);
-        activeSessions.put(uuid, session);
+        double boost = getPlayerBoost(p);
+        AfkSession session;
+        synchronized (soldes) {
+            if (activeSessions.containsKey(uuid)) return;
+            long balance = afkBalances.getOrDefault(uuid, 0L);
+            if (balance <= 0) return;
+            // Retirer le joueur de afkBalances pour éviter une double gestion
+            afkBalances.remove(uuid);
+            session = new AfkSession(p, balance, boost);
+            activeSessions.put(uuid, session);
+        }
         session.start();
     }
 
     // Termine la session AFK active d'un joueur
     private void endSession(Player p) {
-        UUID uuid = p.getUniqueId();
-        if (activeSessions.containsKey(uuid)) {
-            AfkSession session = activeSessions.remove(uuid);
+        AfkSession session = activeSessions.get(p.getUniqueId());
+        if (session != null) {
             session.endSession();
         }
+    }
+
+    // Texte de fin de session : le message du serveur puis, si la revente est ouverte, la ligne qui dit où revendre le reste
+    private String sessionEndMessage(long sessionSeconds, double moneyEarned, int boostPercentage, long remaining) {
+        String text = message("session-end")
+            .replace("{time}", formatTime(sessionSeconds))
+            .replace("{money}", montant(moneyEarned))
+            .replace("{boost}", String.valueOf(boostPercentage));
+        Revente.Reglages r = reventeReglages;
+        if (r.actif()) {
+            String line = remaining >= r.minimum()
+                ? message("session-end-revente-reste", Map.of("reste", duree(remaining)))
+                : message("session-end-revente");
+            text = text + "\n" + line;
+        }
+        return text;
     }
 
     // Vérifie si le monde est dans la whitelist de la config
@@ -587,6 +799,17 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         String subCmd = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+        // Entrée des joueurs : le bouton « Temps AFK » du menu de /money lance cette sous-commande, qui n'est pas listée
+        if (subCmd.equals("revendre")) {
+            if (!(sender instanceof Player joueur)) {
+                sender.sendMessage(message("revente-joueur"));
+            } else if (!joueur.hasPermission("shafktime.revendre")) {
+                sender.sendMessage(message("no-permission"));
+            } else {
+                revente.ouvrir(joueur);
+            }
+            return true;
+        }
         if (!SUBCOMMANDS.contains(subCmd)) {
             sender.sendMessage(usageLine(sender));
             return true;
@@ -635,15 +858,8 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
             sender.sendMessage(message("loading").replace("{player}", target.getName()));
             return true;
         }
-        long current;
-        // Récupère le temps courant depuis la session active si présente
-        if (activeSessions.containsKey(uuid)) {
-            current = activeSessions.get(uuid).getRemainingTime();
-        } else {
-            current = afkBalances.getOrDefault(uuid, 0L);
-        }
         if (subCmd.equals("check")) {
-            sender.sendMessage(checkMsg.replace("{time}", formatTime(current)).replace("{player}", target.getName()));
+            sender.sendMessage(checkMsg.replace("{time}", formatTime(liveBalance(uuid))).replace("{player}", target.getName()));
         } else if (args.length < 3) {
             sender.sendMessage(usageMsg);
             return true;
@@ -653,50 +869,38 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
                 sender.sendMessage(timeInvalid);
                 return true;
             }
-            switch (subCmd) {
-                case "add": {
-                    long newTime = current > Long.MAX_VALUE - amount ? Long.MAX_VALUE : current + amount;
-                    if (activeSessions.containsKey(uuid)) {
-                        activeSessions.get(uuid).addTime(amount);
-                    } else {
-                        afkBalances.put(uuid, newTime);
-                        if (isWorldWhitelisted(target.getWorld())) {
-                            startSession(target);
-                        }
-                    }
-                    writeThrough(uuid);
-                    if (!console) sender.sendMessage(addedMsg.replace("{time}", formatTime(amount)).replace("{player}", target.getName()));
-                    break;
-                }
-                case "take": {
-                    long newTime = Math.max(0, current - amount);
-                    if (activeSessions.containsKey(uuid)) {
-                        activeSessions.get(uuid).setTime(newTime);
-                    } else {
-                        afkBalances.put(uuid, newTime);
-                    }
-                    writeThrough(uuid);
-                    if (!console) sender.sendMessage(takenMsg.replace("{time}", formatTime(amount)).replace("{player}", target.getName()));
-                    break;
-                }
-                case "set": {
-                    if (activeSessions.containsKey(uuid)) {
-                        activeSessions.get(uuid).setTime(amount);
-                    } else {
-                        afkBalances.put(uuid, amount);
-                        if (amount > 0 && isWorldWhitelisted(target.getWorld())) {
-                            startSession(target);
-                        }
-                    }
-                    writeThrough(uuid);
-                    if (!console) sender.sendMessage(setMsg.replace("{time}", formatTime(amount)).replace("{player}", target.getName()));
-                    break;
-                }
-                default:
-                    sender.sendMessage(commandUnknown);
+            modifierTemps(target, subCmd, amount);
+            writeThrough(uuid);
+            if (!console) {
+                String done = switch (subCmd) {
+                    case "add" -> addedMsg;
+                    case "take" -> takenMsg;
+                    default -> setMsg;
+                };
+                sender.sendMessage(done.replace("{time}", formatTime(amount)).replace("{player}", target.getName()));
             }
         }
         return true;
+    }
+
+    // add, take et set : le calcul et l'écriture du nouveau temps se font d'un seul geste sous le verrou des soldes
+    private void modifierTemps(Player target, String mode, long amount) {
+        UUID uuid = target.getUniqueId();
+        boolean demarrer;
+        synchronized (soldes) {
+            AfkSession session = activeSessions.get(uuid);
+            long courant = session != null ? session.remainingBalance : afkBalances.getOrDefault(uuid, 0L);
+            long nouveau = switch (mode) {
+                case "add" -> courant > Long.MAX_VALUE - amount ? Long.MAX_VALUE : courant + amount;
+                case "take" -> Math.max(0, courant - amount);
+                default -> amount;
+            };
+            fixerSolde(uuid, session, nouveau);
+            demarrer = session == null && nouveau > 0 && !mode.equals("take");
+        }
+        if (demarrer && isWorldWhitelisted(target.getWorld())) {
+            startSession(target);
+        }
     }
 
     // Mode réseau : écrit tout de suite en base le temps d'un joueur de ce serveur après une commande d'administration
@@ -826,7 +1030,7 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
     private static final Pattern TIME_PATTERN = Pattern.compile("^(\\d+)([smhd])$");
 
     // Analyse une durée (ex : "5s", "10m", "2h", "1d")
-    private long parseTime(String input) {
+    static long parseTime(String input) {
         Matcher matcher = TIME_PATTERN.matcher(input);
         if (!matcher.find()) return -1;
         try {
@@ -846,36 +1050,26 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
 
     // -------------------- CLASSES INTERNES --------------------
 
-    // Gère une session AFK active pour un joueur
+    // Gère une session AFK active pour un joueur. Les compteurs (temps restant, durée, gain) ne changent que sous le
+    // verrou des soldes : la tâche de la session, la revente et les commandes d'administration les touchent chacune
+    // depuis son propre fil.
     private class AfkSession {
         private final Player player;
         private long sessionSeconds = 0;
         private double moneyEarned = 0.0;
         private long remainingBalance;
-        private BukkitTask task;
+        private boolean ended = false;
+        private volatile BukkitTask task;
         private final double boostMultiplier;
         // Arrondi le boost pour éviter les problèmes d'imprécision
         private final int boostPercentage;
         private BossBar bossBar;
 
-        public AfkSession(Player player, long balance) {
+        public AfkSession(Player player, long balance, double boostMultiplier) {
             this.player = player;
             this.remainingBalance = balance;
-            this.boostMultiplier = getPlayerBoost(player);
+            this.boostMultiplier = boostMultiplier;
             this.boostPercentage = (int) Math.round((boostMultiplier - 1.0) * 100);
-        }
-
-        // Permet d'obtenir le temps restant de la session
-        public long getRemainingTime() {
-            return remainingBalance;
-        }
-
-        public void addTime(long time) {
-            remainingBalance = remainingBalance > Long.MAX_VALUE - time ? Long.MAX_VALUE : remainingBalance + time;
-        }
-
-        public void setTime(long time) {
-            remainingBalance = time;
         }
 
         public void start() {
@@ -884,75 +1078,110 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
                 bossBar.addPlayer(player);
             }
             // Démarrer la tâche de mise à jour du timer et des messages chaque seconde
-            task = Bukkit.getScheduler().runTaskTimer(SHAFKTime.this, () -> {
+            BukkitTask started = Bukkit.getScheduler().runTaskTimer(SHAFKTime.this, () -> {
                 if (!isWorldWhitelisted(player.getWorld())) {
                     endSession();
                     return;
                 }
-                if (remainingBalance > 0) {
-                    remainingBalance--;
-                    sessionSeconds++;
-                    double gain = moneyPerSecond * boostMultiplier;
-                    moneyEarned += gain;
-                } else {
+                long restant;
+                long duree;
+                double gagne;
+                boolean fini = false;
+                synchronized (soldes) {
+                    if (ended) {
+                        return;
+                    }
+                    if (remainingBalance > 0) {
+                        remainingBalance--;
+                        sessionSeconds++;
+                        moneyEarned += moneyPerSecond * boostMultiplier;
+                    } else {
+                        fini = true;
+                    }
+                    restant = remainingBalance;
+                    duree = sessionSeconds;
+                    gagne = moneyEarned;
+                }
+                if (fini) {
                     endSession();
                     return;
                 }
-                updateDisplay();
+                updateDisplay(restant, duree, gagne);
             }, 20L, 20L);
+            task = started;
+            synchronized (soldes) {
+                if (ended) {
+                    // terminée pendant son démarrage (départ du joueur) : la tâche et la barre ne servent plus
+                    started.cancel();
+                    if (bossBar != null) {
+                        bossBar.removeAll();
+                    }
+                }
+            }
         }
 
         /**
          * Met à jour l'actionbar et la bossbar avec le temps restant, l'argent gagné et le boost.
          */
-        private void updateDisplay() {
+        private void updateDisplay(long restant, long duree, double gagne) {
             if (actionbarEnabled) {
                 String actionMsg = actionbarMessage;
-                actionMsg = actionMsg.replace("{time}", formatTime(remainingBalance))
-                    .replace("{money}", montant(moneyEarned))
+                actionMsg = actionMsg.replace("{time}", formatTime(restant))
+                    .replace("{money}", montant(gagne))
                     .replace("{boost}", String.valueOf(boostPercentage));
                 player.sendActionBar(actionMsg);
             }
-            if (bossBar != null) {
+            BossBar barre = bossBar;
+            if (barre != null) {
                 String updatedMsg = bossbarMessage;
-                updatedMsg = updatedMsg.replace("{time}", formatTime(remainingBalance))
-                    .replace("{money}", montant(moneyEarned))
+                updatedMsg = updatedMsg.replace("{time}", formatTime(restant))
+                    .replace("{money}", montant(gagne))
                     .replace("{boost}", String.valueOf(boostPercentage));
-                bossBar.setTitle(updatedMsg);
-                double progress = (double) remainingBalance / Math.max(1, sessionSeconds + remainingBalance);
-                bossBar.setProgress(Math.max(0.0, Math.min(1.0, progress)));
+                barre.setTitle(updatedMsg);
+                double progress = (double) restant / Math.max(1, duree + restant);
+                barre.setProgress(Math.max(0.0, Math.min(1.0, progress)));
             }
         }
 
         public void endSession() {
-            if (task != null) {
-                task.cancel();
-            }
-            if (bossBar != null) {
-                bossBar.removeAll();
-            }
+            long restant;
+            long duree;
+            double gagne;
             UUID uuid = player.getUniqueId();
-            activeSessions.remove(uuid);
-
-            // Si du temps reste, on le remet dans afkBalances
-            if (remainingBalance > 0) {
-                afkBalances.put(uuid, remainingBalance);
-            } else {
-                afkBalances.remove(uuid);
-            }
-
-            if (moneyEarned > 0) {
-                economy.depositPlayer(player, moneyEarned);
-            }
-            if (sessionSeconds >= minSession) {
-                String msg = message("session-end");
-                msg = msg.replace("{time}", formatTime(sessionSeconds))
-                    .replace("{money}", montant(moneyEarned))
-                    .replace("{boost}", String.valueOf(boostPercentage));
-                if (player.isOnline()) {
-                    player.sendMessage(msg);
+            synchronized (soldes) {
+                // une seule fin par session : le départ du joueur et la tâche peuvent arriver en même temps
+                if (ended) {
+                    return;
+                }
+                ended = true;
+                activeSessions.remove(uuid, this);
+                // Si du temps reste, on le remet dans afkBalances
+                if (remainingBalance > 0) {
+                    afkBalances.put(uuid, remainingBalance);
                 } else {
-                    offlineSessions.put(uuid, new OfflineSessionData(sessionSeconds, moneyEarned, boostPercentage));
+                    afkBalances.remove(uuid);
+                }
+                restant = remainingBalance;
+                duree = sessionSeconds;
+                gagne = moneyEarned;
+            }
+            BukkitTask tache = task;
+            if (tache != null) {
+                tache.cancel();
+            }
+            BossBar barre = bossBar;
+            if (barre != null) {
+                barre.removeAll();
+            }
+
+            if (gagne > 0) {
+                economy.depositPlayer(player, gagne);
+            }
+            if (duree >= minSession) {
+                if (player.isOnline()) {
+                    player.sendMessage(sessionEndMessage(duree, gagne, boostPercentage, restant));
+                } else {
+                    offlineSessions.put(uuid, new OfflineSessionData(duree, gagne, boostPercentage, restant));
                 }
             }
             // La sauvegarde du fichier sera effectuée par l'autosave ou dans onDisable()
@@ -964,11 +1193,13 @@ public class SHAFKTime extends JavaPlugin implements Listener, CommandExecutor, 
         long sessionSeconds;
         double moneyEarned;
         int boostPercentage;
+        long remaining;
 
-        public OfflineSessionData(long sessionSeconds, double moneyEarned, int boostPercentage) {
+        public OfflineSessionData(long sessionSeconds, double moneyEarned, int boostPercentage, long remaining) {
             this.sessionSeconds = sessionSeconds;
             this.moneyEarned = moneyEarned;
             this.boostPercentage = boostPercentage;
+            this.remaining = remaining;
         }
     }
 

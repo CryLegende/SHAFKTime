@@ -76,6 +76,10 @@
             <id>jitpack.io</id>
             <url>https://jitpack.io</url>
         </repository>
+        <repository>
+            <id>placeholderapi</id>
+            <url>https://repo.extendedclip.com/content/repositories/placeholderapi/</url>
+        </repository>
     </repositories>
 
     <dependencies>
@@ -96,6 +100,20 @@
             <groupId>org.Cry_Legende</groupId>
             <artifactId>SHNetwork</artifactId>
             <version>1.0</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Facultatif à l'exécution (softdepend) : placeholders %shafktime_...% -->
+        <dependency>
+            <groupId>me.clip</groupId>
+            <artifactId>placeholderapi</artifactId>
+            <version>2.11.6</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Facultatif à l'exécution (softdepend) : journal des reventes -->
+        <dependency>
+            <groupId>org.Cry_Legende</groupId>
+            <artifactId>SHLogs</artifactId>
+            <version>2.0</version>
             <scope>provided</scope>
         </dependency>
         <!-- Chargés par Paper (libraries: de plugin.yml) : le serveur n'embarque que les pilotes MySQL et SQLite -->

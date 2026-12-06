@@ -1,12 +1,19 @@
 # Messages de SHAFKTime. Couleurs avec &.
-# Placeholders : {time}, {money}, {boost} (session), {player}, {server}, {commands} (sous-commandes permises à
+# Placeholders : {time}, {money}, {boost} (session ou revente), {player}, {server}, {commands} (sous-commandes permises à
 # l'expéditeur), {file} et {error} (fichier illisible), {imported} et {present} (import).
+# Revente et menu : {time} durée revendue, {money} SHCoins reçus, {reste} temps qui reste, {reserve} réserve,
+# {taux} taux de revente en pourcents, {minimum} temps minimum. Chaque bouton du menu a un nom et une description (lore).
 # Le texte de la bossbar et celui de l'actionbar sont dans config.yml, avec leurs options.
 
 # Fin d'une session d'AFK récompensé, envoyé au joueur.
 session-end: |-
-  &7&l« &e&lSH &8&l» &7Vous avez passé &e{time} &7en AFK récompensé
-  &7&l« &e&lSH &8&l» &7Vous avez gagné &e{money} SHCoins
+  &7&l« &a&lSH &8&l» &aTemps AFK &8• &7session de &a{time} &7terminée !
+  &8 • &a+{money} SHCoins &7(/money)
+
+# Ligne ajoutée à la fin d'une session AFK quand la revente est ouverte : celle-ci quand il ne reste rien à revendre,
+# la suivante (avec {reste}) quand la réserve atteint le minimum.
+session-end-revente: "&7&l« &e&lSH &8&l» &7Le temps AFK se revend dans &e/money&7."
+session-end-revente-reste: "&7&l« &e&lSH &8&l» &7Il vous reste &e{reste} &7de temps AFK, à revendre dans &e/money&7."
 
 # Commande /shafktime
 admin-usage: "&7&l« &e&lSH &8&l» &7Utilisation : &e/shafktime <{commands}>&7."
@@ -28,3 +35,83 @@ database-error: "&7&l« &c&lSH &8&l» &7La base du réseau ne répond pas."
 import-done: "&7&l« &a&lSH &8&l» &7Importation terminée : &a{imported} &7joueur(s) ajouté(s), &a{present} &7déjà présent(s)."
 import-failed: "&7&l« &c&lSH &8&l» &7L'importation a échoué, &cvérifiez la console&7."
 import-no-network: "&7&l« &c&lSH &8&l» &7Cette commande demande le &cmode réseau &7(SHNetwork installé et base joignable)."
+
+# Revente du temps AFK
+revente-ok: "&7&l« &a&lSH &8&l» &aTemps AFK &8• &7{time} revendues &8• &a+{money} SHCoins &7(/money)"
+revente-desactivee: "&7&l« &c&lSH &8&l» &7La revente du temps AFK est &cfermée &7pour le moment."
+revente-minimum: "&7&l« &c&lSH &8&l» &7Il faut au moins &c{minimum} &7de temps AFK pour en revendre."
+revente-insuffisant: "&7&l« &c&lSH &8&l» &7Votre réserve de temps AFK a changé : &crevente annulée&7, rien n'a été pris."
+revente-chargement: "&7&l« &e&lSH &8&l» &7Votre temps AFK est en cours de chargement, &eréessayez dans un instant&7."
+revente-echec: "&7&l« &c&lSH &8&l» &7Le paiement a échoué : &cvotre temps AFK vous a été rendu&7."
+revente-joueur: "&7&l« &c&lSH &8&l» &7Cette commande se lance &cen jeu&7."
+
+# Durées lues par les joueurs (menu, messages, placeholders)
+duree:
+  heures: "{n} h"
+  minutes: "{n} min"
+  secondes: "{n} s"
+
+# Menu de revente
+menu:
+  retour:
+    nom: "&c⤾ Retour &7(Clic)"
+  choix:
+    titre: "&8&lTemps AFK &8| Revente"
+    info:
+      nom: "&eVotre temps AFK"
+      lore:
+        - ""
+        - "&8&l« &7Du temps AFK en réserve se revend contre des SHCoins. &8&l»"
+        - ""
+        - "&8• &7Réserve: &e{reserve}"
+        - "&8• &7Revente: &e{taux} % &7du gain de base"
+        - "&8• &7Minimum: &e{minimum}"
+        - ""
+        - "&7&o(( &a&oChoisissez la durée à revendre &7&o))"
+    duree:
+      nom: "&aRevendre &e{time}"
+      lore:
+        - ""
+        - "&8&l« &7Échangez ce temps AFK contre des SHCoins. &8&l»"
+        - ""
+        - "&8• &7Vous recevez: &a+{money} SHCoins"
+        - "&8• &7Il vous restera: &e{reste}"
+        - ""
+        - "&7&o(( &a&oCliquez pour continuer &7&o))"
+    tout:
+      nom: "&aTout revendre &e({time})"
+      lore:
+        - ""
+        - "&8&l« &7Échangez toute votre réserve contre des SHCoins. &8&l»"
+        - ""
+        - "&8• &7Vous recevez: &a+{money} SHCoins"
+        - "&8• &7Il vous restera: &e{reste}"
+        - ""
+        - "&7&o(( &a&oCliquez pour continuer &7&o))"
+    rien:
+      nom: "&7Rien à revendre"
+      lore:
+        - ""
+        - "&8&l« &7Il faut au moins {minimum} de temps AFK en réserve. &8&l»"
+        - ""
+        - "&8• &7Réserve: &e{reserve}"
+        - ""
+        - "&7Les votes et les box en donnent."
+  confirmation:
+    titre: "&8&lTemps AFK &8| Confirmation"
+    info:
+      nom: "&eRevente de {time}"
+      lore:
+        - ""
+        - "&8&l« &7Vérifiez avant de confirmer : ce temps ne sera plus à vous. &8&l»"
+        - ""
+        - "&8• &7Temps revendu: &e{time}"
+        - "&8• &7Vous recevez: &a+{money} SHCoins"
+        - "&8• &7Il vous restera: &e{reste}"
+    confirmer:
+      nom: "&aConfirmer la revente"
+      lore:
+        - ""
+        - "&8• &7Vous recevez: &a+{money} SHCoins"
+        - ""
+        - "&7&o(( &a&oCliquez pour revendre {time} &7&o))"
