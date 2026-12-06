@@ -1,7 +1,7 @@
 name: SHAFKTime
 version: '${project.version}'
 main: org.Cry_Legende.sHAFKTime.SHAFKTime
-api-version: '1.20'
+api-version: '1.21'
 description: Rapporte des SHCoins pour le temps passé AFK dans les mondes autorisés, avec bossbar, boosts par permission et revente du temps en réserve.
 author: Cry_Legende
 depend: [Vault]
