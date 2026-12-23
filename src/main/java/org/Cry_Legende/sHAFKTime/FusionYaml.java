@@ -8,8 +8,11 @@ import org.yaml.snakeyaml.nodes.Node;
 import org.yaml.snakeyaml.nodes.NodeTuple;
 import org.yaml.snakeyaml.nodes.ScalarNode;
 import org.yaml.snakeyaml.nodes.SequenceNode;
+import org.yaml.snakeyaml.reader.UnicodeReader;
 
-import java.io.StringReader;
+import java.io.ByteArrayInputStream;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -49,6 +52,14 @@ public final class FusionYaml {
     private record Insertion(int ligne, int ordre, List<String> lignes) {
     }
 
+    /**
+     * Lecteur à donner à SnakeYAML pour un texte déjà en mémoire. SnakeYAML 2.3 lit par tranches de 1024 caractères et
+     * échoue quand un émoji (deux caractères) est coupé au bout d'une tranche ; lu en octets UTF-8, il ne l'est jamais.
+     */
+    public static Reader lecteur(String texte) {
+        return new UnicodeReader(new ByteArrayInputStream(texte.getBytes(StandardCharsets.UTF_8)));
+    }
+
     /** Ajoute à {@code serveur} (texte du fichier du serveur) les options de {@code jar} qui lui manquent. */
     public static Resultat completer(String serveur, String jar, List<String> contenus) {
         String nl = serveur.contains("\r\n") ? "\r\n" : "\n";
@@ -61,8 +72,8 @@ public final class FusionYaml {
         Node racineServeur;
         Node racineJar;
         try {
-            racineServeur = yaml().compose(new StringReader(serveur));
-            racineJar = yaml().compose(new StringReader(jar));
+            racineServeur = yaml().compose(lecteur(serveur));
+            racineJar = yaml().compose(lecteur(jar));
         } catch (RuntimeException e) {
             return new Resultat(serveur, List.of(), "lecture : " + e.getMessage());
         }
@@ -91,10 +102,10 @@ public final class FusionYaml {
 
         // Contrôle : tout ce qui existait garde sa valeur, chaque ajout vaut la valeur du jar.
         try {
-            Object avant = yaml().load(serveur);
-            Object apres = yaml().load(texte);
+            Object avant = yaml().load(lecteur(serveur));
+            Object apres = yaml().load(lecteur(texte));
             Object attendu = copie(avant == null ? new LinkedHashMap<>() : avant);
-            Object valeursJar = yaml().load(jar);
+            Object valeursJar = yaml().load(lecteur(jar));
             for (List<String> chemin : chemins) {
                 poser(attendu, valeursJar, chemin);
             }
